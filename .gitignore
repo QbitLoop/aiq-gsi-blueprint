@@ -1,0 +1,34 @@
+# Secrets
+.env
+
+# Docker volumes
+volumes/
+
+# Model cache
+model-cache/
+.cache/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
+logs/
+
+# Data (uploaded documents stay local)
+data/gsi-documents/*.pdf
+data/gsi-documents/*.docx
+data/gsi-documents/*.txt
+!data/gsi-documents/README.md
+
+# Python
+__pycache__/
+*.pyc
+.venv/

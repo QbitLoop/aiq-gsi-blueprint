@@ -1,0 +1,293 @@
+# =============================================================================
+# AI-Q GSI Blueprint — Unified Docker Compose (9 Services)
+# Full RAG stack + AIRA on a single L40S (48GB VRAM)
+# All LLM/embedding/reranking → hosted NIM APIs (integrate.api.nvidia.com)
+# Only Milvus GPU runs locally (~4GB VRAM)
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # VECTOR DATABASE TIER
+  # ---------------------------------------------------------------------------
+
+  etcd:
+    container_name: etcd
+    image: quay.io/coreos/etcd:v3.5.18
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    volumes:
+      - etcd-data:/etcd
+    command: >
+      etcd
+      -advertise-client-urls=http://127.0.0.1:2379
+      -listen-client-urls=http://0.0.0.0:2379
+      --data-dir=/etcd
+      --initial-advertise-peer-urls=http://127.0.0.1:2380
+      --listen-peer-urls=http://0.0.0.0:2380
+      --initial-cluster=default=http://127.0.0.1:2380
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - nvidia-rag
+    restart: unless-stopped
+
+  minio:
+    container_name: minio
+    image: minio/minio:RELEASE.2024-09-22T00-33-43Z
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    ports:
+      - "9010:9000"
+      - "9011:9001"
+    volumes:
+      - minio-data:/minio_data
+    command: minio server /minio_data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - nvidia-rag
+    restart: unless-stopped
+
+  milvus:
+    container_name: milvus
+    image: milvusdb/milvus:v2.5.4-gpu
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      KNOWHERE_GPU_MEM_POOL_SIZE: "2048:4096"
+    volumes:
+      - milvus-data:/var/lib/milvus
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    networks:
+      - nvidia-rag
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # CACHE TIER
+  # ---------------------------------------------------------------------------
+
+  redis:
+    container_name: redis
+    image: redis/redis-stack:7.2.0-v13
+    ports:
+      - "6379:6379"
+    networks:
+      - nvidia-rag
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # DOCUMENT INGESTION TIER
+  # ---------------------------------------------------------------------------
+
+  nv-ingest:
+    container_name: nv-ingest
+    image: nvcr.io/nvidia/nemo-microservices/nv-ingest:25.3.1
+    ports:
+      - "7670:7670"
+    environment:
+      # --- Hosted API mode: all extraction via NVIDIA APIs ---
+      NGC_API_KEY: ${NGC_API_KEY}
+      NIM_NGC_API_KEY: ${NGC_API_KEY}
+
+      # Embedding model (hosted)
+      EMBEDDING_NIM_MODEL_NAME: nvidia/llama-3.2-nv-embedqa-1b-v2
+      EMBEDDING_NIM_ENDPOINT: https://integrate.api.nvidia.com/v1
+
+      # OCR (hosted)
+      OCR_HTTP_ENDPOINT: https://ai.api.nvidia.com/v1/cv/baidu/paddleocr
+
+      # Page element detection (hosted)
+      YOLOX_HTTP_ENDPOINT: https://ai.api.nvidia.com/v1/cv/nvidia/nemoretriever-page-elements-v2
+
+      # Table detection (hosted)
+      TABLE_DETECTION_HTTP_ENDPOINT: https://ai.api.nvidia.com/v1/cv/nvidia/nemoretriever-table-structure-v1
+
+      # Graphic classification (hosted)
+      GRAPHIC_CLASSIFIER_HTTP_ENDPOINT: https://ai.api.nvidia.com/v1/cv/nvidia/nemoretriever-graphic-elements-v1
+
+      # Internal config
+      MESSAGE_CLIENT_HOST: redis
+      MESSAGE_CLIENT_PORT: 6379
+      NV_INGEST_DEFAULT_TIMEOUT_MS: 600000
+
+      # Disable local NIM containers (use hosted APIs)
+      PADDLE_HTTP_ENDPOINT: ""
+      PADDLE_GRPC_ENDPOINT: ""
+      YOLOX_GRPC_ENDPOINT: ""
+      CACHED_GRPC_ENDPOINT: ""
+      CACHED_HTTP_ENDPOINT: ""
+      DEPLOT_HTTP_ENDPOINT: ""
+      DEPLOT_GRPC_ENDPOINT: ""
+    depends_on:
+      redis:
+        condition: service_started
+    networks:
+      - nvidia-rag
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # RAG PIPELINE TIER
+  # ---------------------------------------------------------------------------
+
+  ingestor-server:
+    container_name: ingestor-server
+    image: nvcr.io/nvidia/blueprint/ingestor-server:2.0.0
+    ports:
+      - "8082:8082"
+    environment:
+      APP_VECTORDB_NAME: milvus
+      APP_VECTORDB_URL: http://milvus:19530
+
+      # Embedding model (hosted API)
+      APP_EMBEDDINGS_MODELNAME: nvidia/llama-3.2-nv-embedqa-1b-v2
+      APP_EMBEDDINGS_SERVERURL: ""
+      APP_EMBEDDINGS_MODELENGINE: nvidia-ai-endpoints
+      APP_EMBEDDINGS_DIMENSIONS: 2048
+
+      # nv-ingest connection
+      APP_NVINGEST_URI: http://nv-ingest:7670
+
+      # Misc
+      APP_TEXTSPLITTER_CHUNKSIZE: 510
+      APP_TEXTSPLITTER_CHUNKOVERLAP: 200
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY}
+      COLLECTION_NAME: gsi_partner_enablement
+      LOGLEVEL: ${LOGLEVEL:-INFO}
+    depends_on:
+      milvus:
+        condition: service_healthy
+      nv-ingest:
+        condition: service_started
+    networks:
+      - nvidia-rag
+    restart: unless-stopped
+
+  rag-server:
+    container_name: rag-server
+    image: nvcr.io/nvidia/blueprint/rag-server:2.0.0
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./configs/rag/prompt.yaml:/prompt.yaml
+    environment:
+      APP_VECTORDB_NAME: milvus
+      APP_VECTORDB_URL: http://milvus:19530
+
+      # LLM (hosted API)
+      APP_LLM_MODELNAME: meta/llama-3.3-70b-instruct
+      APP_LLM_SERVERURL: ""
+      APP_LLM_MODELENGINE: nvidia-ai-endpoints
+
+      # Embedding model (hosted API)
+      APP_EMBEDDINGS_MODELNAME: nvidia/llama-3.2-nv-embedqa-1b-v2
+      APP_EMBEDDINGS_SERVERURL: ""
+      APP_EMBEDDINGS_MODELENGINE: nvidia-ai-endpoints
+      APP_EMBEDDINGS_DIMENSIONS: 2048
+
+      # Reranking model (hosted API)
+      APP_RANKING_MODELNAME: nvidia/llama-3.2-nv-rerankqa-1b-v2
+      APP_RANKING_SERVERURL: ""
+      APP_RANKING_MODELENGINE: nvidia-ai-endpoints
+
+      # Search config
+      APP_RETRIEVER_TOPK: 10
+      APP_RETRIEVER_SCORETHRESHOLD: 0.25
+      COLLECTION_NAME: gsi_partner_enablement
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY}
+      LOGLEVEL: ${LOGLEVEL:-INFO}
+    depends_on:
+      milvus:
+        condition: service_healthy
+    networks:
+      - nvidia-rag
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # AI-Q APPLICATION TIER (AIRA)
+  # ---------------------------------------------------------------------------
+
+  aira-backend:
+    container_name: aira-backend
+    image: nvcr.io/nvidia/blueprint/aira-backend:v1.2.0
+    entrypoint: "/entrypoint.sh"
+    ports:
+      - "3838:3838"
+    environment:
+      AIRA_HOSTED_NIMS: "true"
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY}
+      OPENAI_API_KEY: ${NVIDIA_API_KEY}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-placeholder}
+      AIRA_APPLY_GUARDRAIL: "false"
+      RAG_INGEST_URL: http://ingestor-server:8082/v1
+      RAG_SERVER_URL: http://rag-server:8081/v1
+    volumes:
+      - ./configs/aira:/app/configs
+    depends_on:
+      rag-server:
+        condition: service_started
+      ingestor-server:
+        condition: service_started
+    networks:
+      - nvidia-rag
+    restart: unless-stopped
+
+  aira-frontend:
+    container_name: aira-frontend
+    image: nvcr.io/nvidia/blueprint/aira-frontend:v1.2.0
+    ports:
+      - "3000:3000"
+    environment:
+      NVWB_TRIM_PREFIX: "true"
+      INFERENCE_ORIGIN: http://aira-backend:3838
+    depends_on:
+      - aira-backend
+    networks:
+      - nvidia-rag
+    restart: unless-stopped
+
+# =============================================================================
+# NETWORK & VOLUMES
+# =============================================================================
+
+networks:
+  nvidia-rag:
+    driver: bridge
+
+volumes:
+  etcd-data:
+  minio-data:
+  milvus-data:
