@@ -105,7 +105,7 @@ images=(
     "quay.io/coreos/etcd:v3.5.18"
     "minio/minio:RELEASE.2024-09-22T00-33-43Z"
     "redis/redis-stack:7.2.0-v13"
-    "nvcr.io/nvidia/nemo-microservices/nv-ingest:25.3.1"
+    "nvcr.io/nvidia/nemo-microservices/nv-ingest:25.3.0"
     "nvcr.io/nvidia/blueprint/ingestor-server:2.0.0"
     "nvcr.io/nvidia/blueprint/rag-server:2.0.0"
     "nvcr.io/nvidia/blueprint/aira-backend:v1.2.0"

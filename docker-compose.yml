@@ -115,7 +115,7 @@ services:
 
   nv-ingest:
     container_name: nv-ingest
-    image: nvcr.io/nvidia/nemo-microservices/nv-ingest:25.3.1
+    image: nvcr.io/nvidia/nemo-microservices/nv-ingest:25.3.0
     ports:
       - "7670:7670"
     environment:
@@ -187,6 +187,12 @@ services:
       NVIDIA_API_KEY: ${NVIDIA_API_KEY}
       COLLECTION_NAME: gsi_partner_enablement
       LOGLEVEL: ${LOGLEVEL:-INFO}
+
+      # MinIO connection (for document storage)
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET_NAME: nv-ingest
     depends_on:
       milvus:
         condition: service_healthy
@@ -229,6 +235,12 @@ services:
       COLLECTION_NAME: gsi_partner_enablement
       NVIDIA_API_KEY: ${NVIDIA_API_KEY}
       LOGLEVEL: ${LOGLEVEL:-INFO}
+
+      # MinIO connection (for document storage)
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET_NAME: nv-ingest
     depends_on:
       milvus:
         condition: service_healthy
